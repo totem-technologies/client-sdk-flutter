@@ -1,5 +1,11 @@
 # CHANGELOG
 
+## 2.16.0
+
+### Minor Changes
+
+- Emit `ParticipantPermissionsUpdatedEvent` for remote participants, and only when the permissions actually change - [#1338](https://github.com/livekit/client-sdk-flutter/pull/1338) ([@Ghon4](https://github.com/Ghon4))
+
 ## 2.15.0
 
 ### Minor Changes
