@@ -37,6 +37,8 @@ class Visualizer(
     private var eventSink: EventChannel.EventSink? = null
     private var ffiAudioAnalyzer = FFTAudioAnalyzer()
     private var audioTrack: LKAudioTrack? = audioTrack
+    private val callbackLock = Any()
+    private var stopped = false
     private var amplitudes: FloatArray = FloatArray(0)
     private var bands: FloatArray
     private var loPass: Int = 0
@@ -45,8 +47,15 @@ class Visualizer(
     private var audioFormat = AudioFormat(16, 48000, 1)
 
     fun stop() {
-        audioTrack?.removeSink(this)
+        val track = synchronized(callbackLock) {
+            if (stopped) return
+            stopped = true
+            eventSink = null
+            audioTrack.also { audioTrack = null }
+        }
+        track?.removeSink(this)
         eventChannel?.setStreamHandler(null)
+        eventChannel = null
         ffiAudioAnalyzer.release()
     }
 
@@ -59,37 +68,59 @@ class Visualizer(
         absoluteCaptureTimestampMs: Long
     ) {
 
-        if (audioFormat.sampleRate != sampleRate || audioFormat.bitsPerSample != bitsPerSample || audioFormat.numberOfChannels != numberOfChannels) {
-            audioFormat = AudioFormat(bitsPerSample, sampleRate, numberOfChannels)
-            ffiAudioAnalyzer.configure(audioFormat)
-        }
+        val output = synchronized(callbackLock) {
+            if (stopped) return
+            if (bitsPerSample != 16 || numberOfChannels !in 1..2 || sampleRate <= 0 || numberOfFrames <= 0) return
 
-        ffiAudioAnalyzer.queueInput(audioData)
-        val fft: FloatArray = ffiAudioAnalyzer.fft ?: return
+            if (
+                audioFormat.sampleRate != sampleRate ||
+                audioFormat.bitsPerSample != bitsPerSample ||
+                audioFormat.numberOfChannels != numberOfChannels
+            ) {
+                val updatedFormat = AudioFormat(bitsPerSample, sampleRate, numberOfChannels)
+                try {
+                    ffiAudioAnalyzer.configure(updatedFormat)
+                } catch (_: Exception) {
+                    return
+                }
+                audioFormat = updatedFormat
+            }
 
-        val averages = FloatArray(barCount)
+            val frameBytes = (bitsPerSample / 8).toLong() * numberOfChannels
+            val requestedLimit = audioData.position().toLong() + numberOfFrames.toLong() * frameBytes
+            val frameLimit = minOf(audioData.limit().toLong(), requestedLimit).toInt()
+            val input = audioData.duplicate()
+            input.limit(frameLimit)
+            ffiAudioAnalyzer.queueInput(input)
+            val fft = ffiAudioAnalyzer.fft ?: return
 
-        val sliced = fft.slice(loPass until hiPass)
-        amplitudes = calculateAmplitudeBarsFromFFT(sliced, averages, barCount)
+            val averages = FloatArray(barCount)
+            val sliced = fft.slice(loPass until hiPass)
+            amplitudes = calculateAmplitudeBarsFromFFT(sliced, averages, barCount)
 
-        if(bands.size != amplitudes.size) {
-            bands = amplitudes;
-        }
+            if (bands.size != amplitudes.size) {
+                bands = amplitudes
+            }
 
-        if(this.isCentered) {
-            amplitudes = centerBands(amplitudes)
-        }
+            if (isCentered) {
+                amplitudes = centerBands(amplitudes)
+            }
 
-        if(this.smoothTransition) {
-            bands = bands.mapIndexed { index, value ->
-                smoothTransition(value, amplitudes[index], 0.3f)
-            }.toFloatArray()
-        } else {
-            bands = amplitudes
+            bands = if (smoothTransition) {
+                bands.mapIndexed { index, value ->
+                    smoothTransition(value, amplitudes[index], 0.3f)
+                }.toFloatArray()
+            } else {
+                amplitudes
+            }
+
+            bands
         }
 
         handler.post {
-            eventSink?.success(bands)
+            synchronized(callbackLock) {
+                if (!stopped) eventSink?.success(output)
+            }
         }
     }
 
@@ -98,19 +129,38 @@ class Visualizer(
     }
 
     override fun onListen(arguments: Any?, events: EventChannel.EventSink?) {
-        eventSink = events
+        synchronized(callbackLock) {
+            if (!stopped) eventSink = events
+        }
     }
 
     override fun onCancel(arguments: Any?) {
-        eventSink = null
+        synchronized(callbackLock) {
+            eventSink = null
+        }
     }
 
     init {
-        eventChannel = EventChannel(binaryMessenger, "io.livekit.audio.visualizer/eventChannel-" + audioTrack.id() + "-" + visualizerId)
-        eventChannel?.setStreamHandler(this)
         bands = FloatArray(barCount)
-        ffiAudioAnalyzer.configure(audioFormat)
-        audioTrack.addSink(this)
+        try {
+            eventChannel = EventChannel(binaryMessenger, "io.livekit.audio.visualizer/eventChannel-${audioTrack.id()}-$visualizerId")
+            eventChannel?.setStreamHandler(this)
+            ffiAudioAnalyzer.configure(audioFormat)
+            audioTrack.addSink(this)
+        } catch (e: Exception) {
+            try {
+                audioTrack.removeSink(this)
+            } catch (_: Exception) {}
+            try {
+                eventChannel?.setStreamHandler(null)
+            } catch (_: Exception) {}
+            eventChannel = null
+            try {
+                ffiAudioAnalyzer.release()
+            } catch (_: Exception) {}
+            this.audioTrack = null
+            throw e
+        }
     }
 }
 

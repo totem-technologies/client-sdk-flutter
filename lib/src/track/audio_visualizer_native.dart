@@ -6,12 +6,15 @@ import 'package:flutter_webrtc/flutter_webrtc.dart';
 
 import '../events.dart' show AudioVisualizerEvent;
 import '../support/native.dart' show Native;
+import '../support/platform.dart' show lkPlatformIs, PlatformType;
 import '../track/local/local.dart';
 import 'audio_visualizer.dart';
 
 class AudioVisualizerNative extends AudioVisualizer {
   EventChannel? _eventChannel;
   StreamSubscription? _streamSubscription;
+  String? _trackId;
+  Future<void> _operation = Future.value();
 
   final AudioTrack? _audioTrack;
   final AudioVisualizerOptions visualizerOptions;
@@ -22,24 +25,27 @@ class AudioVisualizerNative extends AudioVisualizer {
     onDispose(() async {
       await events.dispose();
     });
+    onDispose(stop);
   }
 
   @override
-  Future<void> start() async {
-    if (_eventChannel != null) {
-      return;
-    }
+  Future<void> start() => _serialize(() async {
+    if (isDisposed || _eventChannel != null) return;
 
-    await Native.startVisualizer(
-      mediaStreamTrack.id!,
+    final trackId = mediaStreamTrack.id!;
+    final started = await Native.startVisualizer(
+      trackId,
       isCentered: visualizerOptions.centeredBands,
       barCount: visualizerOptions.barCount,
       visualizerId: visualizerId,
       smoothTransition: visualizerOptions.smoothTransition,
     );
 
-    _eventChannel = EventChannel('io.livekit.audio.visualizer/eventChannel-${mediaStreamTrack.id}-$visualizerId');
+    if (lkPlatformIs(PlatformType.android) && !started) return;
+    _trackId = trackId;
+    _eventChannel = EventChannel('io.livekit.audio.visualizer/eventChannel-$trackId-$visualizerId');
     _streamSubscription = _eventChannel?.receiveBroadcastStream().listen((event) {
+      if (isDisposed || mediaStreamTrack.id != trackId) return;
       events.emit(
         AudioVisualizerEvent(
           track: _audioTrack!,
@@ -47,21 +53,26 @@ class AudioVisualizerNative extends AudioVisualizer {
         ),
       );
     });
-  }
+  });
 
   @override
-  Future<void> stop() async {
-    if (_eventChannel == null) {
-      return;
+  Future<void> stop() => _serialize(() async {
+    final trackId = _trackId;
+    if (trackId == null) return;
+    try {
+      await _streamSubscription?.cancel();
+    } finally {
+      _streamSubscription = null;
+      _eventChannel = null;
+      _trackId = null;
+      await Native.stopVisualizer(trackId, visualizerId: visualizerId);
     }
+  });
 
-    // Cancel subscription before native stop, otherwise the native
-    // StreamHandler is already removed and cancel throws MissingPluginException.
-    await _streamSubscription?.cancel();
-    _streamSubscription = null;
-    _eventChannel = null;
-
-    await Native.stopVisualizer(mediaStreamTrack.id!, visualizerId: visualizerId);
+  Future<void> _serialize(Future<void> Function() action) {
+    final next = _operation.then((_) => action());
+    _operation = next.catchError((Object _) {});
+    return next;
   }
 }
 

@@ -41,6 +41,7 @@ class AudioRenderer(
 
   private var eventChannel: EventChannel? = null
   private var eventSink: EventChannel.EventSink? = null
+  private val callbackLock = Any()
   private var isAttached = false
   private var droppedFrameCount = 0L
 
@@ -49,30 +50,40 @@ class AudioRenderer(
   }
 
   init {
-    val channelName = "io.livekit.audio.renderer/channel-$rendererId"
-    eventChannel = EventChannel(binaryMessenger, channelName)
-    eventChannel?.setStreamHandler(this)
-
-    // Attach to the audio track
-    audioTrack.addSink(this)
-    isAttached = true
+    try {
+      val channelName = "io.livekit.audio.renderer/channel-$rendererId"
+      eventChannel = EventChannel(binaryMessenger, channelName)
+      eventChannel?.setStreamHandler(this)
+      isAttached = true
+      audioTrack.addSink(this)
+    } catch (e: Exception) {
+      detach()
+      throw e
+    }
   }
 
   fun detach() {
-    if (isAttached) {
-      audioTrack.removeSink(this)
+    val shouldRemoveSink = synchronized(callbackLock) {
+      if (!isAttached) return@synchronized false
       isAttached = false
+      eventSink = null
+      true
     }
+    if (shouldRemoveSink) audioTrack.removeSink(this)
     eventChannel?.setStreamHandler(null)
-    eventSink = null
+    eventChannel = null
   }
 
   override fun onListen(arguments: Any?, events: EventChannel.EventSink?) {
-    eventSink = events
+    synchronized(callbackLock) {
+      if (isAttached) eventSink = events
+    }
   }
 
   override fun onCancel(arguments: Any?) {
-    eventSink = null
+    synchronized(callbackLock) {
+      eventSink = null
+    }
   }
 
   override fun onData(
@@ -83,8 +94,8 @@ class AudioRenderer(
     numberOfFrames: Int,
     absoluteCaptureTimestampMs: Long
   ) {
-    eventSink?.let { sink ->
-      val convertedData = try {
+    val sink = synchronized(callbackLock) { if (isAttached) eventSink else null } ?: return
+    val convertedData = try {
         // Convert audio data to the target format
         convertAudioData(
           audioData,
@@ -98,13 +109,11 @@ class AudioRenderer(
         null
       }
 
-      if (convertedData == null) {
-        return@let
-      }
+    if (convertedData == null) return
 
-      // Send to Flutter on the main thread
-      handler.post {
-        sink.success(convertedData)
+    handler.post {
+      synchronized(callbackLock) {
+        if (isAttached && eventSink === sink) sink.success(convertedData)
       }
     }
   }
