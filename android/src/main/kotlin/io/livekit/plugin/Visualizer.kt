@@ -18,6 +18,7 @@ package io.livekit.plugin
 
 import android.os.Handler
 import android.os.Looper
+import android.util.Log
 import io.flutter.plugin.common.BinaryMessenger
 import io.flutter.plugin.common.EventChannel
 import org.webrtc.AudioTrack
@@ -30,33 +31,101 @@ class Visualizer(
     private var isCentered: Boolean,
     private var smoothTransition: Boolean,
     audioTrack: LKAudioTrack,
-    binaryMessenger: BinaryMessenger,
-    visualizerId: String
+    private val binaryMessenger: BinaryMessenger,
+    private val visualizerId: String
 ) : EventChannel.StreamHandler, AudioTrackSink {
     private var eventChannel: EventChannel? = null
     private var eventSink: EventChannel.EventSink? = null
-    private var ffiAudioAnalyzer = FFTAudioAnalyzer()
-    private var audioTrack: LKAudioTrack? = audioTrack
     private val callbackLock = Any()
-    private var stopped = false
+
+    private val analyzer = FFTAudioAnalyzer()
+    private var audioTrack: LKAudioTrack? = audioTrack
     private var amplitudes: FloatArray = FloatArray(0)
     private var bands: FloatArray
     private var loPass: Int = 0
     private var hiPass: Int = 80
 
     private var audioFormat = AudioFormat(16, 48000, 1)
+    private var analyzerFailed = false
+
+    private var stopped = false
+    private var startAttempted = false
+    internal val isStopping: Boolean
+        get() = synchronized(callbackLock) { stopped }
+    internal val isCleanedUp: Boolean
+        get() = !sinkAttached && eventChannel == null && !analyzerConfigured
+
+    private var sinkAttached = false
+    private var analyzerConfigured = false
+
+    internal fun start() {
+        synchronized(callbackLock) {
+            check(!stopped) { "Visualizer has already been stopped" }
+            if (startAttempted) return
+            startAttempted = true
+        }
+
+        try {
+            eventChannel = EventChannel(
+                binaryMessenger,
+                "io.livekit.audio.visualizer/eventChannel-${audioTrack?.id()}-$visualizerId"
+            )
+            eventChannel?.setStreamHandler(this)
+            analyzerConfigured = true
+            analyzer.configure(audioFormat)
+            sinkAttached = true
+            audioTrack?.addSink(this)
+        } catch (error: Exception) {
+            try {
+                stop()
+            } catch (cleanupError: Exception) {
+                if (cleanupError !== error) error.addSuppressed(cleanupError)
+            }
+            throw error
+        }
+    }
 
     fun stop() {
-        val track = synchronized(callbackLock) {
-            if (stopped) return
+        synchronized(callbackLock) {
             stopped = true
             eventSink = null
-            audioTrack.also { audioTrack = null }
         }
-        track?.removeSink(this)
-        eventChannel?.setStreamHandler(null)
-        eventChannel = null
-        ffiAudioAnalyzer.release()
+
+        var failure: Exception? = null
+        fun attempt(cleanup: () -> Unit) {
+            try {
+                cleanup()
+            } catch (error: Exception) {
+                val previousFailure = failure
+                if (previousFailure == null) failure = error else if (previousFailure !== error) previousFailure.addSuppressed(error)
+            }
+        }
+
+        val track = audioTrack
+        if (sinkAttached && track != null) {
+            attempt {
+                track.removeSink(this)
+                sinkAttached = false
+                audioTrack = null
+            }
+        }
+
+        val channel = eventChannel
+        if (channel != null) {
+            attempt {
+                channel.setStreamHandler(null)
+                eventChannel = null
+            }
+        }
+
+        if (analyzerConfigured) {
+            attempt {
+                analyzer.release()
+                analyzerConfigured = false
+            }
+        }
+
+        failure?.let { throw it }
     }
 
     override fun onData(
@@ -68,58 +137,58 @@ class Visualizer(
         absoluteCaptureTimestampMs: Long
     ) {
 
-        val output = synchronized(callbackLock) {
+        synchronized(callbackLock) {
             if (stopped) return
-            if (bitsPerSample != 16 || numberOfChannels !in 1..2 || sampleRate <= 0 || numberOfFrames <= 0) return
+            if (bitsPerSample != 16 || sampleRate <= 0 || numberOfChannels !in 1..2 || numberOfFrames <= 0) return
 
-            if (
-                audioFormat.sampleRate != sampleRate ||
-                audioFormat.bitsPerSample != bitsPerSample ||
-                audioFormat.numberOfChannels != numberOfChannels
-            ) {
+            if (audioFormat.sampleRate != sampleRate || audioFormat.bitsPerSample != bitsPerSample || audioFormat.numberOfChannels != numberOfChannels) {
                 val updatedFormat = AudioFormat(bitsPerSample, sampleRate, numberOfChannels)
                 try {
-                    ffiAudioAnalyzer.configure(updatedFormat)
-                } catch (_: Exception) {
+                    analyzer.configure(updatedFormat)
+                    audioFormat = updatedFormat
+                } catch (_: RuntimeException) {
                     return
                 }
-                audioFormat = updatedFormat
             }
 
-            val frameBytes = (bitsPerSample / 8).toLong() * numberOfChannels
-            val requestedLimit = audioData.position().toLong() + numberOfFrames.toLong() * frameBytes
-            val frameLimit = minOf(audioData.limit().toLong(), requestedLimit).toInt()
-            val input = audioData.duplicate()
-            input.limit(frameLimit)
-            ffiAudioAnalyzer.queueInput(input)
-            val fft = ffiAudioAnalyzer.fft ?: return
+            val validBytes = minOf(audioData.remaining().toLong(), numberOfFrames.toLong() * numberOfChannels * 2).toInt()
+            val input = audioData.duplicate().apply { limit(position() + validBytes) }
+            try {
+                analyzer.queueInput(input)
+                analyzerFailed = false
+            } catch (error: RuntimeException) {
+                if (!analyzerFailed) Log.w("Visualizer", "Audio analysis failed", error)
+                analyzerFailed = true
+                return
+            }
+            val fft: FloatArray = analyzer.fft ?: return
 
             val averages = FloatArray(barCount)
+
             val sliced = fft.slice(loPass until hiPass)
             amplitudes = calculateAmplitudeBarsFromFFT(sliced, averages, barCount)
 
-            if (bands.size != amplitudes.size) {
-                bands = amplitudes
+            if(bands.size != amplitudes.size) {
+                bands = amplitudes;
             }
 
-            if (isCentered) {
+            if(this.isCentered) {
                 amplitudes = centerBands(amplitudes)
             }
 
-            bands = if (smoothTransition) {
-                bands.mapIndexed { index, value ->
+            if(this.smoothTransition) {
+                bands = bands.mapIndexed { index, value ->
                     smoothTransition(value, amplitudes[index], 0.3f)
                 }.toFloatArray()
             } else {
-                amplitudes
+                bands = amplitudes
             }
 
-            bands
-        }
-
-        handler.post {
-            synchronized(callbackLock) {
-                if (!stopped) eventSink?.success(output)
+            val output = bands
+            handler.post {
+                synchronized(callbackLock) {
+                    if (!stopped) eventSink?.success(output)
+                }
             }
         }
     }
@@ -142,25 +211,6 @@ class Visualizer(
 
     init {
         bands = FloatArray(barCount)
-        try {
-            eventChannel = EventChannel(binaryMessenger, "io.livekit.audio.visualizer/eventChannel-${audioTrack.id()}-$visualizerId")
-            eventChannel?.setStreamHandler(this)
-            ffiAudioAnalyzer.configure(audioFormat)
-            audioTrack.addSink(this)
-        } catch (e: Exception) {
-            try {
-                audioTrack.removeSink(this)
-            } catch (_: Exception) {}
-            try {
-                eventChannel?.setStreamHandler(null)
-            } catch (_: Exception) {}
-            eventChannel = null
-            try {
-                ffiAudioAnalyzer.release()
-            } catch (_: Exception) {}
-            this.audioTrack = null
-            throw e
-        }
     }
 }
 

@@ -43,6 +43,7 @@ class AudioRenderer(
   private var eventSink: EventChannel.EventSink? = null
   private val callbackLock = Any()
   private var isAttached = false
+  private var sinkAttached = false
   private var droppedFrameCount = 0L
 
   private val handler: Handler by lazy {
@@ -55,23 +56,47 @@ class AudioRenderer(
       eventChannel = EventChannel(binaryMessenger, channelName)
       eventChannel?.setStreamHandler(this)
       isAttached = true
+      sinkAttached = true
       audioTrack.addSink(this)
     } catch (e: Exception) {
-      detach()
+      try {
+        detach()
+      } catch (cleanupError: Exception) {
+        if (cleanupError !== e) e.addSuppressed(cleanupError)
+      }
       throw e
     }
   }
 
   fun detach() {
-    val shouldRemoveSink = synchronized(callbackLock) {
-      if (!isAttached) return@synchronized false
+    synchronized(callbackLock) {
       isAttached = false
       eventSink = null
-      true
     }
-    if (shouldRemoveSink) audioTrack.removeSink(this)
-    eventChannel?.setStreamHandler(null)
-    eventChannel = null
+
+    var failure: Exception? = null
+    fun attempt(cleanup: () -> Unit) {
+      try {
+        cleanup()
+      } catch (error: Exception) {
+        val previous = failure
+        if (previous == null) failure = error else if (previous !== error) previous.addSuppressed(error)
+      }
+    }
+
+    if (sinkAttached) {
+      attempt {
+        audioTrack.removeSink(this)
+        sinkAttached = false
+      }
+    }
+    eventChannel?.let { channel ->
+      attempt {
+        channel.setStreamHandler(null)
+        eventChannel = null
+      }
+    }
+    failure?.let { throw it }
   }
 
   override fun onListen(arguments: Any?, events: EventChannel.EventSink?) {
