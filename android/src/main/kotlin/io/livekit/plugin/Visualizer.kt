@@ -97,7 +97,8 @@ class Visualizer(
                 cleanup()
             } catch (error: Exception) {
                 val previousFailure = failure
-                if (previousFailure == null) failure = error else if (previousFailure !== error) previousFailure.addSuppressed(error)
+                if (previousFailure == null) failure =
+                    error else if (previousFailure !== error) previousFailure.addSuppressed(error)
             }
         }
 
@@ -151,7 +152,8 @@ class Visualizer(
                 }
             }
 
-            val validBytes = minOf(audioData.remaining().toLong(), numberOfFrames.toLong() * numberOfChannels * 2).toInt()
+            val validBytes =
+                minOf(audioData.remaining().toLong(), numberOfFrames.toLong() * numberOfChannels * 2).toInt()
             val input = audioData.duplicate().apply { limit(position() + validBytes) }
             try {
                 analyzer.queueInput(input)
@@ -168,15 +170,15 @@ class Visualizer(
             val sliced = fft.slice(loPass until hiPass)
             amplitudes = calculateAmplitudeBarsFromFFT(sliced, averages, barCount)
 
-            if(bands.size != amplitudes.size) {
+            if (bands.size != amplitudes.size) {
                 bands = amplitudes;
             }
 
-            if(this.isCentered) {
+            if (this.isCentered) {
                 amplitudes = centerBands(amplitudes)
             }
 
-            if(this.smoothTransition) {
+            if (this.smoothTransition) {
                 bands = bands.mapIndexed { index, value ->
                     smoothTransition(value, amplitudes[index], 0.3f)
                 }.toFloatArray()
@@ -184,10 +186,9 @@ class Visualizer(
                 bands = amplitudes
             }
 
-            val output = bands
             handler.post {
                 synchronized(callbackLock) {
-                    if (!stopped) eventSink?.success(output)
+                    if (!stopped) eventSink?.success(bands)
                 }
             }
         }
@@ -214,7 +215,7 @@ class Visualizer(
     }
 }
 
-private fun centerBands(bands: FloatArray): FloatArray {
+internal fun centerBands(bands: FloatArray): FloatArray {
     val centeredBands = FloatArray(bands.size)
     var leftIndex = bands.size / 2;
     var rightIndex = leftIndex;
@@ -234,7 +235,7 @@ private fun centerBands(bands: FloatArray): FloatArray {
     return centeredBands
 }
 
-private  fun smoothTransition(from: Float, to: Float, factor: Float): Float {
+internal fun smoothTransition(from: Float, to: Float, factor: Float): Float {
     val delta = to - from
     val easedFactor = easeInOutCubic(factor)
     return from + delta * easedFactor
@@ -251,7 +252,7 @@ private fun easeInOutCubic(t: Float): Float {
 private const val MIN_CONST = 0.1f
 private const val MAX_CONST = 8.0f
 
-private fun calculateAmplitudeBarsFromFFT(
+internal fun calculateAmplitudeBarsFromFFT(
     fft: List<Float>,
     averages: FloatArray,
     barCount: Int,
@@ -307,4 +308,3 @@ private fun calculateAmplitudeBarsFromFFT(
 
     return amplitudes
 }
-

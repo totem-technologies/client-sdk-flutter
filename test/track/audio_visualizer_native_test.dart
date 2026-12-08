@@ -277,6 +277,38 @@ void main() {
       await visualizer.dispose();
     });
 
+    test('dispose cancels a queued event before native stop and emits nothing', () async {
+      final stopCalled = Completer<void>();
+      final allowStop = Completer<void>();
+      messenger.setMockMethodCallHandler(methodChannel, (call) async {
+        nativeCalls.add(call);
+        if (call.method == 'stopVisualizer') {
+          stopCalled.complete();
+          await allowStop.future;
+        }
+        return call.method == 'startVisualizer' ? true : null;
+      });
+      MockStreamHandlerEventSink? eventSink;
+      final visualizer = AudioVisualizerNative(track, visualizerOptions: const AudioVisualizerOptions());
+      _registerEventChannel(messenger, visualizer, eventChannels, onListen: (_, sink) => eventSink = sink);
+      final receivedEvents = <Object?>[];
+      visualizer.events.listen(receivedEvents.add);
+
+      await visualizer.start();
+      await Future<void>.delayed(Duration.zero);
+      eventSink!.success({'level': 1});
+      final disposing = visualizer.dispose();
+      await stopCalled.future;
+      await Future<void>.delayed(Duration.zero);
+
+      expect(receivedEvents, isEmpty);
+      expect(nativeCalls.map((call) => call.method), ['startVisualizer', 'stopVisualizer']);
+      allowStop.complete();
+      await disposing;
+      await Future<void>.delayed(Duration.zero);
+      expect(receivedEvents, isEmpty);
+    });
+
     test('stop cancels the subscription before native cleanup', () async {
       final order = <String>[];
       messenger.setMockMethodCallHandler(methodChannel, (call) async {
@@ -359,13 +391,15 @@ void _registerEventChannel(
   AudioVisualizerNative visualizer,
   List<String> events, {
   List<String>? order,
+  void Function(Object?, MockStreamHandlerEventSink)? onListen,
 }) {
   messenger.setMockStreamHandler(
     EventChannel('io.livekit.audio.visualizer/eventChannel-track-1-${visualizer.visualizerId}'),
     _TestStreamHandler(
-      onListenCallback: (arguments) {
+      onListenCallback: (arguments, sink) {
         events.add('listen:$arguments');
         order?.add('listen');
+        onListen?.call(arguments, sink);
       },
       onCancelCallback: () => order?.add('cancel'),
     ),
@@ -373,14 +407,14 @@ void _registerEventChannel(
 }
 
 class _TestStreamHandler extends MockStreamHandler {
-  final void Function(Object? arguments) onListenCallback;
+  final void Function(Object? arguments, MockStreamHandlerEventSink sink) onListenCallback;
   final void Function() onCancelCallback;
 
   _TestStreamHandler({required this.onListenCallback, required this.onCancelCallback});
 
   @override
   void onListen(Object? arguments, MockStreamHandlerEventSink events) {
-    onListenCallback(arguments);
+    onListenCallback(arguments, events);
   }
 
   @override
