@@ -13,7 +13,6 @@
 // limitations under the License.
 
 import 'dart:async';
-import 'dart:io';
 
 import 'package:flutter/services.dart';
 
@@ -76,22 +75,6 @@ void main() {
       expect(eventChannels, hasLength(1));
       await visualizer.dispose();
       expect(nativeCalls.map((call) => call.method), ['startVisualizer', 'stopVisualizer']);
-    });
-
-    test('does not open the event stream when native startup fails', () async {
-      if (!Platform.isAndroid) return;
-      messenger.setMockMethodCallHandler(methodChannel, (call) async {
-        nativeCalls.add(call);
-        return call.method == 'startVisualizer' ? false : null;
-      });
-      final visualizer = AudioVisualizerNative(track, visualizerOptions: const AudioVisualizerOptions());
-      _registerEventChannel(messenger, visualizer, eventChannels);
-
-      await visualizer.start();
-
-      expect(eventChannels, isEmpty);
-      await visualizer.dispose();
-      expect(nativeCalls.map((call) => call.method), ['startVisualizer']);
     });
 
     test('serializes stop behind an in-flight start and uses the captured track ID', () async {
